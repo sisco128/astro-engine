@@ -20,31 +20,43 @@ import { ORB_POLICIES } from '../domain/orb-policy.js';
 import { LIFE_PHASE_BODIES, lifePhaseFor, type LifePhase } from '../domain/life-phases.js';
 import type { BodyId } from '../ephemeris/bodies.js';
 import type { JulianDayUT } from '../ephemeris/swe.js';
-import { contactsFor, type Contact } from './resonance.js';
+import { contactsFor, exactCrossings, type Contact } from './resonance.js';
 
 /** The four bodies whose returns carry a named phase. Any body can be requested. */
 export const RETURN_BODIES: readonly BodyId[] = LIFE_PHASE_BODIES;
 
 /**
- * Multiple exact contacts inside one retrograde loop are one life event, not
- * several. A Saturn Return crosses the exact degree two or three times over
- * several months as Saturn stations and reverses within orb — measured on the
- * reference chart (12 Aug 1987), the widest such spread was Pluto's square at
- * 0.86 years (314 days) across four passes. Consecutive passes closer
- * together than this are folded into one occurrence.
+ * Several stays inside orb during one retrograde loop are one life event, not
+ * several. A Saturn Return crosses the exact degree once or three times over
+ * several months as Saturn stations and reverses within orb, and the body can
+ * come back inside orb once more without reaching the degree at all. Measured
+ * on the reference chart (12 Aug 1987), the widest gap between two consecutive
+ * stays of the same loop was 266 days, on Chiron's waning square. Consecutive
+ * stays closer together than this threshold are folded into one occurrence.
  *
- * The threshold has a wide margin on both sides: over twice the widest
- * observed spread, and still more than five times short of the tightest
- * REAL gap between two distinct occurrences — one full orbital period, at
- * minimum Saturn's 29.5 years. There is no ambiguous middle ground between
- * "still the same return" and "the next one", so getting the exact number
- * right matters less than staying inside that gap.
+ * The threshold has a wide margin on both sides: almost seven times the widest
+ * observed gap, and still more than five times short of the tightest REAL gap
+ * between two distinct occurrences — one full orbital period, at minimum
+ * Saturn's, 28.3 years from leaving one return to entering the next. There is
+ * no ambiguous middle ground between "still the same return" and "the next
+ * one", so getting the exact number right matters less than staying inside
+ * that gap.
  */
 const RETURN_CLUSTER_DAYS = 1825;
 
 export interface ReturnPass {
   readonly exactJd: number;
   readonly precisionDays: number;
+}
+
+/**
+ * One stay inside orb, with the exact crossings it really contains: one for a
+ * plain pass, two when a station turns the body around after it has gone past
+ * the exact degree, none when it turns around before reaching it.
+ */
+interface Visit {
+  readonly contact: Contact;
+  readonly crossings: readonly ReturnPass[];
 }
 
 export interface PlanetaryReturn {
@@ -67,11 +79,25 @@ export interface PlanetaryReturn {
    * judgement about which one best represents the window, not a measurement —
    * recorded here rather than left implicit. A caller that wants a different
    * one has the whole list in `passes`.
+   *
+   * Only where `passes` is empty (see there) is this a closest approach
+   * rather than a crossing, and `precisionDays` is then coarse enough to say
+   * so.
    */
   readonly exactJd: number;
   readonly precisionDays: number;
   readonly durationDays: number;
-  /** Every exact crossing in this occurrence, chronological. Length 1 unless Saturn/Uranus/Chiron/Pluto retrograded through orb. */
+  /**
+   * Every exact crossing in this occurrence, chronological: the instants at
+   * which the separation is zero, and nothing else. One for a plain pass;
+   * three or five when the body retrogrades back over the degree. The count is
+   * odd because the body arrives from one side and leaves on the other.
+   *
+   * A stay inside orb that turns back before reaching exact widens the window
+   * (`enterJd`, `exitJd`) but is not a pass and is not listed. The list is
+   * empty, or even in number, only where the scan's horizon cuts the
+   * occurrence short.
+   */
   readonly passes: readonly ReturnPass[];
   /** Absent for a body or aspect the vocabulary does not cover. */
   readonly phase: LifePhase | undefined;
@@ -92,45 +118,52 @@ export interface PlanetaryReturnsRequest {
   readonly policy?: OrbPolicy;
 }
 
-function clusterPasses(contacts: readonly Contact[]): {
+function clusterPasses(visits: readonly Visit[]): {
   enterJd: number;
   exitJd: number;
   exactJd: number;
   precisionDays: number;
   passes: ReturnPass[];
 }[] {
-  const groups: Contact[][] = [];
+  const groups: Visit[][] = [];
 
-  for (const contact of contacts) {
+  for (const visit of visits) {
     const group = groups[groups.length - 1];
     const previous = group?.[group.length - 1];
     if (
       group !== undefined &&
       previous !== undefined &&
-      contact.enterJd - previous.exitJd <= RETURN_CLUSTER_DAYS
+      visit.contact.enterJd - previous.contact.exitJd <= RETURN_CLUSTER_DAYS
     ) {
-      group.push(contact);
+      group.push(visit);
     } else {
-      groups.push([contact]);
+      groups.push([visit]);
     }
   }
 
   return groups.map((group) => {
-    const passes = group.map((contact) => ({
-      exactJd: contact.exactJd,
-      precisionDays: contact.precisionDays,
-    }));
+    // The window is every stay inside orb; the passes are only the crossings.
+    const passes = group.flatMap((visit) => visit.crossings);
     // Lower-middle pass by index — deterministic, and does not need an extra
-    // ephemeris call to find the slowest (most-stationary) one.
-    const middle = group[Math.floor((group.length - 1) / 2)];
-    if (middle === undefined)
-      throw new Error('unreachable: a cluster always has at least one pass');
+    // ephemeris call to find the slowest (most-stationary) one. With an odd
+    // count, which is every occurrence the horizon does not cut, it is simply
+    // the middle one.
+    const middlePass = passes[Math.floor((passes.length - 1) / 2)];
+    const middleVisit = group[Math.floor((group.length - 1) / 2)];
+    if (middleVisit === undefined)
+      throw new Error('unreachable: a cluster always has at least one visit');
+    // No crossing at all: the horizon fell while the body was still on its
+    // way in. The closest approach stands in, with its own coarse precision.
+    const representative = middlePass ?? {
+      exactJd: middleVisit.contact.exactJd,
+      precisionDays: middleVisit.contact.precisionDays,
+    };
 
     return {
-      enterJd: Math.min(...group.map((contact) => contact.enterJd)),
-      exitJd: Math.max(...group.map((contact) => contact.exitJd)),
-      exactJd: middle.exactJd,
-      precisionDays: middle.precisionDays,
+      enterJd: Math.min(...group.map((visit) => visit.contact.enterJd)),
+      exitJd: Math.max(...group.map((visit) => visit.contact.exitJd)),
+      exactJd: representative.exactJd,
+      precisionDays: representative.precisionDays,
       passes,
     };
   });
@@ -146,7 +179,7 @@ function returnsForBody(input: {
 }): PlanetaryReturn[] {
   const { body, natalLon, birthJd, toJd, policy } = input;
 
-  const byKey = new Map<string, Contact[]>();
+  const byKey = new Map<string, Visit[]>();
   for (const [aspect, orbDeg] of Object.entries(policy) as [AspectId, number][]) {
     const contacts = contactsFor({
       body,
@@ -157,24 +190,33 @@ function returnsForBody(input: {
       options: { orbDeg, aspects: [aspect] },
     });
     for (const contact of contacts) {
+      // The contact carries one instant per stay inside orb, which is what
+      // the funnel wants. A return lists crossings, so each stay is searched
+      // again for all of them — two, one or none.
+      const crossings = exactCrossings({ contact, natalLon, orbDeg }).map((crossing) => ({
+        exactJd: crossing.jd,
+        precisionDays: crossing.precision,
+      }));
       const key = `${contact.aspect}:${String(contact.side)}`;
       const list = byKey.get(key) ?? [];
-      list.push(contact);
+      list.push({ contact, crossings });
       byKey.set(key, list);
     }
   }
 
   const found: PlanetaryReturn[] = [];
 
-  for (const contacts of byKey.values()) {
-    contacts.sort((a, b) => a.exactJd - b.exactJd);
-    // Every contact in this group shares one (aspect, side) — that is how
+  for (const visits of byKey.values()) {
+    // Stays inside orb of one (aspect, side) never overlap, so entry order is
+    // chronological order.
+    visits.sort((a, b) => a.contact.enterJd - b.contact.enterJd);
+    // Every visit in this group shares one (aspect, side) — that is how
     // byKey grouped them — so the first one names the group. It always
-    // exists: a group only appears in byKey because a contact was pushed
+    // exists: a group only appears in byKey because a visit was pushed
     // into it, but index access cannot see that.
-    const first = contacts[0];
+    const first = visits[0];
     if (first === undefined) continue;
-    const { aspect, side } = first;
+    const { aspect, side } = first.contact;
 
     // At the birth instant the transiting body IS the natal position, so a
     // conjunction scan starting exactly there finds itself already "in orb"
@@ -186,7 +228,7 @@ function returnsForBody(input: {
     // Chiron, whose motion is markedly irregular — has its whole lingering
     // absorbed into the one discarded window rather than resurfacing as a
     // false "occurrence 1" a few months in.
-    const windows = clusterPasses(contacts).filter((window) => window.enterJd > birthJd);
+    const windows = clusterPasses(visits).filter((window) => window.enterJd > birthJd);
 
     windows.forEach((window, index) => {
       found.push({

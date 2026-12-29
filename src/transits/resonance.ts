@@ -21,7 +21,7 @@
  */
 
 import { BODIES, type BodyId } from '../ephemeris/bodies.js';
-import { bodyState, type JulianDayUT } from '../ephemeris/swe.js';
+import { bodyState, lonSpeedAt, type JulianDayUT } from '../ephemeris/swe.js';
 import { signedSeparation, wrap180 } from '../math/angle.js';
 import { brentRoot } from '../math/rootfind.js';
 import { ASPECTS, type AspectId } from '../domain/orb-policy.js';
@@ -225,6 +225,106 @@ function findExactContact(
   }
 
   return { jd: bestJd, precision: width / samples };
+}
+
+/**
+ * Every exact crossing inside one orb interval, in chronological order.
+ *
+ * `findExactContact` above answers a different question — one instant to stand
+ * for the visit — and the funnel is tuned on that answer. A planetary return
+ * publishes its passes as "every exact crossing", which is a count, and a
+ * count needs every root. A station inside orb turns the body around: it can
+ * cross the exact degree, go a little past, and cross it again without ever
+ * leaving orb. Seen from the two ends of the interval that visit shows no sign
+ * change at all, so it reads as a near miss — one date reported, one crossing
+ * lost — while a real near miss gets a date although it never reached exact.
+ *
+ * Between two stations the longitude is monotone, so a stretch holds at most
+ * one crossing and a sign change across it is exactly one root. The interval
+ * is cut at its stations — the roots of the longitude speed — and each stretch
+ * is tested on its own. A visit that never reaches exact returns an empty
+ * list: a closest approach is not a crossing.
+ *
+ * The stations are looked for at the scan step. Two of them closer together
+ * than one step would be missed, and with them a pair of crossings; no body
+ * that retrogrades for weeks or months gets near that.
+ */
+export function exactCrossings(request: {
+  readonly contact: Pick<Contact, 'body' | 'aspect' | 'side' | 'enterJd' | 'exitJd'>;
+  readonly natalLon: number;
+  readonly orbDeg: number;
+  /** Root-finding tolerance in days. 1e-6 is about 0.086 seconds. */
+  readonly toleranceDays?: number;
+}): { jd: number; precision: number }[] {
+  const { contact, natalLon, orbDeg } = request;
+  const { body, side, enterJd, exitJd } = contact;
+  const tolerance = request.toleranceDays ?? 1e-6;
+  const angle = ASPECTS[contact.aspect].angle;
+  if (!(exitJd > enterJd)) return [];
+
+  const f = (jd: number): number =>
+    signedSeparation(bodyState(jd as JulianDayUT, body).lon, natalLon, angle, side);
+
+  const cuts = cutAtStations({ body, f, enterJd, exitJd, orbDeg, tolerance });
+  const crossings: { jd: number; precision: number }[] = [];
+  // An interval that opens exactly on the contact: only the natal placement
+  // itself, at the birth instant of a conjunction scan.
+  if (cuts[0]?.f === 0) crossings.push({ jd: enterJd, precision: 0 });
+
+  for (let i = 1; i < cuts.length; i += 1) {
+    const from = cuts[i - 1];
+    const to = cuts[i];
+    if (from === undefined || to === undefined) continue;
+
+    if (to.f === 0) {
+      crossings.push({ jd: to.jd, precision: 0 });
+    } else if (from.f * to.f < 0) {
+      const root = brentRoot(f, from.jd, to.jd, { tolerance });
+      crossings.push({ jd: root.x, precision: root.precision });
+    }
+  }
+
+  return crossings;
+}
+
+/**
+ * Where an orb interval is cut into monotone stretches: every sample at the
+ * scan step, plus every station between two samples. The samples alone would
+ * already catch crossings a step apart; the stations are what catch two
+ * crossings inside the same step.
+ */
+function cutAtStations(input: {
+  body: BodyId;
+  f: (jd: number) => number;
+  enterJd: number;
+  exitJd: number;
+  orbDeg: number;
+  tolerance: number;
+}): { jd: number; f: number }[] {
+  const { body, f, enterJd, exitJd, orbDeg, tolerance } = input;
+  const width = exitJd - enterJd;
+  const speed = (jd: number): number => lonSpeedAt(jd as JulianDayUT, body);
+  const sampleAt = (jd: number): { jd: number; f: number; speed: number } => ({
+    jd,
+    f: f(jd),
+    speed: speed(jd),
+  });
+
+  const stretches = Math.max(4, Math.ceil(width / scanStepDays(body, orbDeg)));
+  let previous = sampleAt(enterJd);
+  const cuts: { jd: number; f: number }[] = [previous];
+
+  for (let i = 1; i <= stretches; i += 1) {
+    const current = sampleAt(i === stretches ? exitJd : enterJd + (width * i) / stretches);
+    if (previous.speed * current.speed < 0) {
+      const station = brentRoot(speed, previous.jd, current.jd, { tolerance }).x;
+      cuts.push({ jd: station, f: f(station) });
+    }
+    cuts.push(current);
+    previous = current;
+  }
+
+  return cuts;
 }
 
 function buildContact(input: {
