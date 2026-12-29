@@ -12,7 +12,8 @@
 
 import { beforeAll, describe, expect, it } from 'vitest';
 
-import { ORB_POLICIES } from '../../src/domain/orb-policy.js';
+import { ASPECTS, ORB_POLICIES } from '../../src/domain/orb-policy.js';
+import type { BodyId } from '../../src/ephemeris/bodies.js';
 import {
   bodyState,
   jdFromUtc,
@@ -20,6 +21,7 @@ import {
   setForbidFallback,
   type JulianDayUT,
 } from '../../src/ephemeris/swe.js';
+import { signedSeparation } from '../../src/math/angle.js';
 import {
   planetaryReturns,
   RETURN_BODIES,
@@ -30,7 +32,36 @@ import { useRepoEphemeris } from '../helpers/ephem-path.js';
 const EPHE_PATH = useRepoEphemeris();
 
 let natalJd: JulianDayUT;
+let horizonJd: JulianDayUT;
+let natalLon: Map<BodyId, number>;
 let events: PlanetaryReturn[];
+
+/** The UTC calendar day of an instant: what an almanac would print. */
+const dayOf = (jd: number): string =>
+  new Date((jd - 2440587.5) * 86_400_000).toISOString().slice(0, 10);
+
+/** One body's events for another birth instant, over 60 years. */
+function eventsBornAt(
+  utc: { year: number; month: number; day: number; hour: number; minute: number },
+  body: BodyId,
+): PlanetaryReturn[] {
+  const birthJd = jdFromUtc(utc);
+  return planetaryReturns({
+    bodies: [body],
+    natalLon: new Map([[body, bodyState(birthJd, body).lon]]),
+    birthJd,
+    toJd: (birthJd + 365.25 * 60) as JulianDayUT,
+  });
+}
+
+function only(list: PlanetaryReturn[], aspect: string, side: 1 | -1): PlanetaryReturn {
+  const found = list.filter((event) => event.aspect === aspect && event.side === side);
+  const first = found[0];
+  if (first === undefined || found.length !== 1) {
+    throw new Error(`expected exactly one ${aspect} on side ${String(side)}`);
+  }
+  return first;
+}
 
 const ageOf = (event: PlanetaryReturn): number => (event.exactJd - natalJd) / 365.25;
 
@@ -57,13 +88,10 @@ beforeAll(() => {
   // 12 Aug 1987, 11:32 CEST Rome. One scan for the whole suite: a century of
   // four bodies costs about 1.2 seconds.
   natalJd = jdFromUtc({ year: 1987, month: 8, day: 12, hour: 9, minute: 32 });
-  const natalLon = new Map(RETURN_BODIES.map((id) => [id, bodyState(natalJd, id).lon]));
+  horizonJd = (natalJd + 365.25 * 100) as JulianDayUT;
+  natalLon = new Map(RETURN_BODIES.map((id) => [id, bodyState(natalJd, id).lon]));
 
-  events = planetaryReturns({
-    natalLon,
-    birthJd: natalJd,
-    toJd: (natalJd + 365.25 * 100) as JulianDayUT,
-  });
+  events = planetaryReturns({ natalLon, birthJd: natalJd, toJd: horizonJd });
 });
 
 describe('the milestones land where the ephemeris puts them', () => {
@@ -182,6 +210,108 @@ describe('retrograde passes fold into one occurrence', () => {
   });
 });
 
+/**
+ * `passes` promises every exact crossing, and the plan this engine was built
+ * against asked for precisely that: "exactly 3" on a triple passage, "exactly
+ * 5" on a quintuple one. Nothing checked the count, and it was wrong in both
+ * directions. A stay inside orb that holds a station can cross the degree
+ * twice — reported as one date, a day or two off — and a stay that turns back
+ * short of the degree was listed as a pass although it never got there.
+ *
+ * The days below were cross-checked outside this codebase, with pyswisseph
+ * sampling each window every 72 minutes: same count on every event of four
+ * charts, every instant within three seconds.
+ */
+describe('a pass is an exact crossing, and nothing else', () => {
+  it('puts every pass at zero separation', () => {
+    for (const event of events) {
+      const natal = natalLon.get(event.body);
+      if (natal === undefined) throw new Error('unreachable: every event has a natal longitude');
+
+      for (const pass of event.passes) {
+        const lon = bodyState(pass.exactJd as JulianDayUT, event.body).lon;
+        const off = signedSeparation(lon, natal, ASPECTS[event.aspect].angle, event.side);
+        // A millionth of a day at Saturn's fastest is a ten-millionth of a degree.
+        expect(Math.abs(off)).toBeLessThan(1e-5);
+      }
+    }
+  });
+
+  it('counts an odd number of passes wherever the horizon does not cut in', () => {
+    // The body arrives on one side of the degree and leaves on the other, so
+    // it crosses once, three times or five. Two or four is a miscount.
+    for (const event of events) {
+      if (event.exitJd >= horizonJd) continue;
+      expect(event.passes.length % 2).toBe(1);
+    }
+  });
+
+  it('does not list a stay inside orb that turns back before exact', () => {
+    // Chiron comes within orb in September 2037, stations short of the degree
+    // and withdraws; the return itself is the following June. The window
+    // keeps the first stay. The passes do not.
+    const chironReturn = find('chiron', 'conjunction', 1, 1);
+    expect(chironReturn.passes.map((pass) => dayOf(pass.exactJd))).toEqual(['2038-06-17']);
+    expect(dayOf(chironReturn.exactJd)).toBe('2038-06-17');
+    expect(dayOf(chironReturn.enterJd).slice(0, 7)).toBe('2037-09');
+  });
+
+  it('finds both crossings of a stay that holds a station', () => {
+    // Pluto's waxing square: four stays inside orb between 2027 and 2029.
+    // The first and the last never reach the degree; the third reaches it
+    // twice, retrograde in August and direct in December.
+    const square = find('pluto', 'square', 1, 1);
+    expect(square.passes.map((pass) => dayOf(pass.exactJd))).toEqual([
+      '2028-02-14',
+      '2028-08-11',
+      '2028-12-22',
+    ]);
+    // The representative instant is the middle one: the retrograde crossing.
+    expect(dayOf(square.exactJd)).toBe('2028-08-11');
+  });
+
+  it('counts a triple passage as exactly three', () => {
+    // Neptune's waxing square, born 1 Oct 1985. A fourth stay inside orb, at
+    // the turn of 2027, stops two thirds of a degree short: it stretches the
+    // window into January and adds no pass.
+    const square = only(
+      eventsBornAt({ year: 1985, month: 10, day: 1, hour: 10, minute: 0 }, 'neptune'),
+      'square',
+      1,
+    );
+    expect(square.passes.map((pass) => dayOf(pass.exactJd))).toEqual([
+      '2025-04-26',
+      '2025-09-16',
+      '2026-02-26',
+    ]);
+    expect(dayOf(square.exitJd).slice(0, 7)).toBe('2027-01');
+  });
+
+  it('counts a quintuple passage as exactly five', () => {
+    // Born three months earlier, the same square is crossed five times: two
+    // of its three stays inside orb hold a station, and two crossings each.
+    const born = { year: 1985, month: 7, day: 1, hour: 10, minute: 0 };
+
+    const neptune = only(eventsBornAt(born, 'neptune'), 'square', 1);
+    expect(neptune.passes.map((pass) => dayOf(pass.exactJd))).toEqual([
+      '2025-06-12',
+      '2025-07-27',
+      '2026-03-27',
+      '2026-11-03',
+      '2027-01-20',
+    ]);
+
+    const pluto = only(eventsBornAt(born, 'pluto'), 'square', 1);
+    expect(pluto.passes.map((pass) => dayOf(pass.exactJd))).toEqual([
+      '2024-04-07',
+      '2024-05-28',
+      '2025-01-29',
+      '2025-08-22',
+      '2025-12-03',
+    ]);
+  });
+});
+
 describe('the vocabulary is attached, not computed', () => {
   it('names every event of the four covered bodies', () => {
     for (const event of events) {
@@ -198,10 +328,10 @@ describe('the vocabulary is attached, not computed', () => {
   it('computes a body outside the vocabulary without naming it', () => {
     // The engine computes anything; the vocabulary names four. Jupiter's
     // return exists and is real — it just carries no phase label.
-    const natalLon = new Map([['jupiter' as const, bodyState(natalJd, 'jupiter').lon]]);
+    const jupiterLon = new Map([['jupiter' as const, bodyState(natalJd, 'jupiter').lon]]);
     const jupiter = planetaryReturns({
       bodies: ['jupiter'],
-      natalLon,
+      natalLon: jupiterLon,
       birthJd: natalJd,
       toJd: (natalJd + 365.25 * 15) as JulianDayUT,
     });

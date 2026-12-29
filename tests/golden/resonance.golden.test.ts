@@ -15,7 +15,12 @@ import {
   bodyState,
   type JulianDayUT,
 } from '../../src/ephemeris/swe.js';
-import { resonancesFor, scanStepDays } from '../../src/transits/resonance.js';
+import {
+  contactsFor,
+  exactCrossings,
+  resonancesFor,
+  scanStepDays,
+} from '../../src/transits/resonance.js';
 import { separation } from '../../src/math/angle.js';
 import { useRepoEphemeris } from '../helpers/ephem-path.js';
 
@@ -182,6 +187,40 @@ describe('retrograde loops produce several passes over the same degree', () => {
     // The prototype used 30 for every body.
     const longest = Math.max(...found.map((r) => r.durationDays));
     expect(longest).toBeGreaterThan(60);
+  });
+});
+
+describe('a stay inside orb can hold two crossings, or none', () => {
+  /**
+   * A contact carries one instant, and the funnel is tuned on that. Counting
+   * crossings is a different question, asked by the planetary returns: a
+   * station inside orb lets the body cross the degree, go past and cross it
+   * again without leaving, or turn back before it ever arrives.
+   */
+  function neptuneSquareStays(born: { year: number; month: number; day: number }): number[] {
+    const birthJd = jdFromUtc({ ...born, hour: 10, minute: 0 });
+    const natalLon = bodyState(birthJd, 'neptune').lon;
+
+    const stays = contactsFor({
+      body: 'neptune',
+      member: 'neptune',
+      natalLon,
+      fromJd: birthJd,
+      toJd: (birthJd + 365.25 * 45) as JulianDayUT,
+      options: { orbDeg: 1, aspects: ['square'] },
+    }).filter((contact) => contact.side === 1);
+
+    return stays.map((contact) => exactCrossings({ contact, natalLon, orbDeg: 1 }).length);
+  }
+
+  it('finds two crossings where the body turns around past the degree', () => {
+    // Three stays, five crossings: the first and the last hold a station.
+    expect(neptuneSquareStays({ year: 1985, month: 7, day: 1 })).toEqual([2, 1, 2]);
+  });
+
+  it('finds none where the body turns around short of the degree', () => {
+    // Four stays, three crossings: the last one stops 0.67 degrees away.
+    expect(neptuneSquareStays({ year: 1985, month: 10, day: 1 })).toEqual([1, 1, 1, 0]);
   });
 });
 
