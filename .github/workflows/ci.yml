@@ -66,10 +66,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-14 is arm64 — the dev machine. Running both proves the
+        # macos-15 is arm64 — the dev machine. Running both proves the
         # prebuilt N-API binary story on the deploy target and locally, and
         # that nothing ever invokes node-gyp.
-        os: [ubuntu-latest, macos-14]
+        #
+        # Pinned to a version, not `macos-latest`, so the image does not change
+        # under the suite. The price is that GitHub retires images: macos-14
+        # went in November 2026, and a retired label does not fail a test — it
+        # cancels the job before it starts and marks the whole run cancelled.
+        os: [ubuntu-latest, macos-15]
 
     steps:
       - uses: actions/checkout@v4
